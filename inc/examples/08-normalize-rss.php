@@ -1,13 +1,16 @@
 <?php
 /**
- * Example 8 — Normalize inbound RSS / ActivityPub HTML.
+ * Example 8 — Normalize inbound RSS / ActivityPub HTML (walk-and-emit sanitizer).
  *
  * Scenario:     When ingesting content from federated sources you cannot trust
- *               the markup. Enforce a tight tag + attribute allow-list and
- *               reject dangerous URL schemes on href/src.
- * Teaches:      Tag + attribute allow-lists — strip anything not on the list;
- *               on kept tags, strip attributes not on the per-tag allow-list.
- *               Also: URL-scheme validation on href/src.
+ *               the markup. Enforce a tight tag + attribute allow-list, reject
+ *               dangerous URL schemes on href/src, and drop disallowed subtrees
+ *               (including their contents) entirely.
+ * Teaches:      The "walk-and-emit" pattern. Rather than mutating the input in
+ *               place, walk it once with WP_HTML_Processor::create_fragment()
+ *               and build a new string containing only allowed content. This
+ *               is the only reliable way to remove elements — the Tag Processor
+ *               cannot delete markup.
  * Hooked into:  Nothing by default — exposed as a helper. Wire into your
  *               ActivityPub or RSS importer as appropriate. Example:
  *                   add_filter( 'activitypub_the_content', 'html_api_examples_normalize', 5 );
@@ -55,13 +58,12 @@ function html_api_examples_normalize_safe_schemes() {
 }
 
 /**
- * Normalize untrusted HTML against the allow-list.
+ * Sanitize untrusted HTML against the allow-list.
  *
- * - Tags not in the allow-list are unwrapped to their text content
- *   (implemented by rewriting the tag name to a passthrough <span> and
- *   stripping all attributes).
- * - Kept tags have their attribute set trimmed to the per-tag allow-list.
- * - href/src attributes with disallowed URL schemes are removed.
+ * The important guarantee: disallowed elements (including <script>, <style>,
+ * <iframe>, unknown tags) are dropped ENTIRELY — their opening tag, contents,
+ * and closing tag are all removed from the output. This is what makes it a
+ * real sanitizer rather than an attribute stripper.
  *
  * @param string $html Untrusted HTML.
  * @return string Sanitized HTML.
@@ -71,55 +73,107 @@ function html_api_examples_normalize( $html ) {
 		return '';
 	}
 
-	$allow  = html_api_examples_normalize_allowlist();
+	$allow   = html_api_examples_normalize_allowlist();
 	$schemes = html_api_examples_normalize_safe_schemes();
 
-	$processor = new WP_HTML_Tag_Processor( $html );
+	$processor = WP_HTML_Processor::create_fragment( $html );
+	if ( ! $processor ) {
+		return '';
+	}
 
-	while ( $processor->next_tag() ) {
-		$tag = strtolower( (string) $processor->get_tag() );
+	$out = '';
 
-		if ( ! isset( $allow[ $tag ] ) ) {
-			// Not on the allow-list: strip every attribute. (Content between
-			// opener and closer is preserved as text.)
-			foreach ( $processor->get_attribute_names_with_prefix( '' ) ?? array() as $attr ) {
-				$processor->remove_attribute( $attr );
+	while ( $processor->next_token() ) {
+		// If any ancestor is a disallowed tag, drop this token. Skipped:
+		// - 'html' / 'body' — synthetic root wrappers for fragment parses.
+		// - anything starting with '#' — pseudo-node markers like '#text'
+		//   that appear as the last breadcrumb entry for non-tag tokens.
+		$inside_disallowed = false;
+		foreach ( $processor->get_breadcrumbs() as $ancestor ) {
+			if ( '' === $ancestor || '#' === $ancestor[0] ) {
+				continue;
 			}
+			$ancestor_lc = strtolower( $ancestor );
+			if ( 'html' === $ancestor_lc || 'body' === $ancestor_lc ) {
+				continue;
+			}
+			if ( ! isset( $allow[ $ancestor_lc ] ) ) {
+				$inside_disallowed = true;
+				break;
+			}
+		}
+		if ( $inside_disallowed ) {
 			continue;
 		}
 
-		$permitted = $allow[ $tag ];
-		$present   = $processor->get_attribute_names_with_prefix( '' ) ?? array();
+		$type = $processor->get_token_type();
 
-		foreach ( $present as $attr ) {
-			$attr_lc = strtolower( $attr );
-			if ( ! in_array( $attr_lc, $permitted, true ) ) {
-				$processor->remove_attribute( $attr );
-				continue;
-			}
-			if ( 'href' === $attr_lc || 'src' === $attr_lc ) {
-				$value = (string) $processor->get_attribute( $attr );
-				if ( ! html_api_examples_normalize_is_safe_url( $value, $schemes ) ) {
-					$processor->remove_attribute( $attr );
-				}
-			}
+		if ( '#text' === $type ) {
+			$out .= esc_html( $processor->get_modifiable_text() );
+			continue;
 		}
+
+		if ( '#tag' !== $type ) {
+			// Comments, doctype, funky insertion — drop.
+			continue;
+		}
+
+		$tag = strtolower( (string) $processor->get_tag() );
+
+		// Defensive: on a closer, breadcrumbs may already have popped the
+		// element being closed. Filter here so we never emit a closer for a
+		// disallowed tag.
+		if ( ! isset( $allow[ $tag ] ) ) {
+			continue;
+		}
+
+		if ( $processor->is_tag_closer() ) {
+			$out .= '</' . $tag . '>';
+			continue;
+		}
+
+		$out .= html_api_examples_normalize_render_opener( $processor, $tag, $allow[ $tag ], $schemes );
 	}
 
-	$sanitized = $processor->get_updated_html();
-
 	// Final well-formedness pass (WordPress 6.7+). Guarantees closed tags,
-	// consistent attribute quoting, and encoded control characters, even if
-	// the input was malformed. Falls back to the sanitized string if the
-	// normalizer refuses the input.
+	// consistent attribute quoting, and encoded control characters — even
+	// though we already emit only well-formed strings, this normalizes any
+	// serialization edge cases (attribute quoting, entity handling).
 	if ( method_exists( 'WP_HTML_Processor', 'normalize' ) ) {
-		$normalized = WP_HTML_Processor::normalize( $sanitized );
+		$normalized = WP_HTML_Processor::normalize( $out );
 		if ( is_string( $normalized ) ) {
 			return $normalized;
 		}
 	}
 
-	return $sanitized;
+	return $out;
+}
+
+/**
+ * Rebuild an allowed element's opening tag with only permitted, safe attributes.
+ *
+ * @param WP_HTML_Processor  $processor    Processor positioned on the opener.
+ * @param string             $tag          Lowercase tag name.
+ * @param array<int, string> $permitted    Permitted attribute names for this tag.
+ * @param array<int, string> $safe_schemes URL schemes allowed on href/src.
+ * @return string
+ */
+function html_api_examples_normalize_render_opener( $processor, $tag, $permitted, $safe_schemes ) {
+	$attrs = '';
+	foreach ( $processor->get_attribute_names_with_prefix( '' ) ?? array() as $attr ) {
+		$attr_lc = strtolower( $attr );
+		if ( ! in_array( $attr_lc, $permitted, true ) ) {
+			continue;
+		}
+		$value = (string) $processor->get_attribute( $attr );
+		if ( ( 'href' === $attr_lc || 'src' === $attr_lc )
+			&& ! html_api_examples_normalize_is_safe_url( $value, $safe_schemes )
+		) {
+			continue;
+		}
+		$attrs .= ' ' . $attr_lc . '="' . esc_attr( $value ) . '"';
+	}
+	return '<' . $tag . $attrs . '>';
 }
 
 function html_api_examples_normalize_is_safe_url( $url, $safe_schemes ) {
@@ -127,17 +181,15 @@ function html_api_examples_normalize_is_safe_url( $url, $safe_schemes ) {
 	if ( '' === $url ) {
 		return false;
 	}
-	// Protocol-relative URLs are treated as https.
 	if ( 0 === strpos( $url, '//' ) ) {
 		return true;
 	}
-	// Relative URLs (no scheme) are considered safe.
 	if ( '/' === $url[0] || '#' === $url[0] || '?' === $url[0] ) {
 		return true;
 	}
 	$scheme = strtolower( (string) wp_parse_url( $url, PHP_URL_SCHEME ) );
 	if ( '' === $scheme ) {
-		return true; // relative
+		return true;
 	}
 	return in_array( $scheme, $safe_schemes, true );
 }
