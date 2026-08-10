@@ -27,7 +27,7 @@ function App() {
 		type: 'table',
 		perPage: 20,
 		page: 1,
-		fields: [ 'chapter', 'label', 'description', 'file' ],
+		fields: [ 'chapter', 'label', 'description', 'file', 'enabled' ],
 		layout: {},
 	} );
 
