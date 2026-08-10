@@ -106,7 +106,20 @@ function html_api_examples_normalize( $html ) {
 		}
 	}
 
-	return $processor->get_updated_html();
+	$sanitized = $processor->get_updated_html();
+
+	// Final well-formedness pass (WordPress 6.7+). Guarantees closed tags,
+	// consistent attribute quoting, and encoded control characters, even if
+	// the input was malformed. Falls back to the sanitized string if the
+	// normalizer refuses the input.
+	if ( method_exists( 'WP_HTML_Processor', 'normalize' ) ) {
+		$normalized = WP_HTML_Processor::normalize( $sanitized );
+		if ( is_string( $normalized ) ) {
+			return $normalized;
+		}
+	}
+
+	return $sanitized;
 }
 
 function html_api_examples_normalize_is_safe_url( $url, $safe_schemes ) {

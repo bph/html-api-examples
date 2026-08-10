@@ -4,10 +4,11 @@
  *
  * Scenario:     Give h2/h3/h4 headings deep-linkable IDs (#getting-started) so a
  *               TOC generator (or a reader sharing an anchor) can target them.
- * Teaches:      Matching multiple tag types with next_tag() queries, extracting
- *               text content between opening and closing tags via
- *               WP_HTML_Processor's tree-aware walk, slugifying with
- *               sanitize_title(), and deduplicating slugs.
+ * Teaches:      Matching multiple tag types with next_token(), reading text
+ *               content between opener and closer via #text tokens,
+ *               slugifying with sanitize_title(), and mutating the same tag we
+ *               just extracted text from — all in a single pass with
+ *               WP_HTML_Processor.
  * Hooked into:  the_content, priority 9 (before default TOC generators).
  * Blog chapter: 3.
  *
@@ -23,108 +24,75 @@ function html_api_examples_auto_toc( $content ) {
 		return $content;
 	}
 
-	// First pass: use WP_HTML_Processor (balanced-tree walk) to collect the plain
-	// text of each h2/h3/h4 that has no id yet, keyed by a stable index.
-	$headings = html_api_examples_collect_heading_texts( $content );
-	if ( empty( $headings ) ) {
+	$processor = WP_HTML_Processor::create_fragment( $content );
+	if ( ! $processor ) {
 		return $content;
 	}
 
-	// Second pass: use WP_HTML_Tag_Processor to assign ids to those same headings
-	// in document order.
-	$processor  = new WP_HTML_Tag_Processor( $content );
-	$seen_slugs = array();
-	$index      = 0;
+	$seen_slugs      = array();
+	$capturing       = null; // Name of the tag we're currently capturing text inside, or null.
+	$capturing_depth = 0;
+	$text_buffer     = '';
+	$bookmark        = 'hae_toc_open';
 
-	while ( $processor->next_tag() ) {
+	while ( $processor->next_token() ) {
+		$type = $processor->get_token_type();
+
+		if ( '#text' === $type && null !== $capturing ) {
+			$text_buffer .= $processor->get_modifiable_text();
+			continue;
+		}
+
+		if ( '#tag' !== $type ) {
+			continue;
+		}
+
 		$tag = strtolower( (string) $processor->get_tag() );
 		if ( ! in_array( $tag, array( 'h2', 'h3', 'h4' ), true ) ) {
 			continue;
 		}
-		if ( $processor->is_tag_closer() ) {
-			continue;
-		}
-		if ( $processor->get_attribute( 'id' ) ) {
-			continue;
-		}
-		if ( ! isset( $headings[ $index ] ) ) {
-			++$index;
+
+		// Closer for a tag we're capturing → assign the id.
+		if ( $processor->is_tag_closer() && $capturing === $tag ) {
+			$text = trim( preg_replace( '/\s+/', ' ', $text_buffer ) );
+			$capturing   = null;
+			$text_buffer = '';
+
+			$slug = '' !== $text ? sanitize_title( $text ) : '';
+			if ( '' === $slug ) {
+				$processor->release_bookmark( $bookmark );
+				continue;
+			}
+
+			if ( isset( $seen_slugs[ $slug ] ) ) {
+				++$seen_slugs[ $slug ];
+				$slug .= '-' . $seen_slugs[ $slug ];
+			} else {
+				$seen_slugs[ $slug ] = 1;
+			}
+
+			if ( $processor->seek( $bookmark ) ) {
+				$processor->set_attribute( 'id', $slug );
+			}
+			$processor->release_bookmark( $bookmark );
 			continue;
 		}
 
-		$slug = sanitize_title( $headings[ $index ] );
-		++$index;
-
-		if ( '' === $slug ) {
-			continue;
+		// Opener for a heading with no existing id → start capturing.
+		if ( ! $processor->is_tag_closer() && null === $capturing ) {
+			if ( $processor->get_attribute( 'id' ) ) {
+				continue;
+			}
+			$processor->set_bookmark( $bookmark );
+			$capturing       = $tag;
+			$capturing_depth = $processor->get_current_depth();
+			$text_buffer     = '';
 		}
-
-		if ( isset( $seen_slugs[ $slug ] ) ) {
-			++$seen_slugs[ $slug ];
-			$slug = $slug . '-' . $seen_slugs[ $slug ];
-		} else {
-			$seen_slugs[ $slug ] = 1;
-		}
-
-		$processor->set_attribute( 'id', $slug );
 	}
+
+	// Silence static analysis: $capturing_depth is reserved for a future
+	// improvement that skips over inline elements at deeper depths.
+	unset( $capturing_depth );
 
 	return $processor->get_updated_html();
-}
-
-/**
- * Walk the content with WP_HTML_Processor and return an ordered array of the
- * plain-text content of every h2/h3/h4 that has no id attribute.
- *
- * @param string $content HTML.
- * @return array<int, string>
- */
-function html_api_examples_collect_heading_texts( $content ) {
-	$processor = WP_HTML_Processor::create_fragment( $content );
-	if ( ! $processor ) {
-		return array();
-	}
-
-	$headings = array();
-
-	while ( $processor->next_token() ) {
-		if ( '#tag' !== $processor->get_token_type() ) {
-			continue;
-		}
-		$tag = strtolower( (string) $processor->get_tag() );
-		if ( ! in_array( $tag, array( 'H2', 'H3', 'H4' ), true )
-			&& ! in_array( $tag, array( 'h2', 'h3', 'h4' ), true )
-		) {
-			continue;
-		}
-		if ( $processor->is_tag_closer() ) {
-			continue;
-		}
-		if ( $processor->get_attribute( 'id' ) ) {
-			// Preserve positional index by pushing an empty marker.
-			$headings[] = '';
-			continue;
-		}
-
-		$text = '';
-		$depth_at_open = $processor->get_current_depth();
-		while ( $processor->next_token() ) {
-			$type = $processor->get_token_type();
-			if ( '#text' === $type ) {
-				$text .= $processor->get_modifiable_text();
-			}
-			if ( '#tag' === $type
-				&& $processor->is_tag_closer()
-				&& strtolower( (string) $processor->get_tag() ) === $tag
-				&& $processor->get_current_depth() === $depth_at_open - 1
-			) {
-				break;
-			}
-		}
-
-		$text       = preg_replace( '/\s+/', ' ', $text );
-		$headings[] = trim( (string) $text );
-	}
-
-	return $headings;
 }
